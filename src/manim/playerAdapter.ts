@@ -1,5 +1,6 @@
 import * as manimWeb from 'manim-web';
 import type { ConstructableScene, SceneStateChange } from './runtime';
+import { attachSceneRenderHooks } from './renderOptimizer';
 import { safely } from './runtimeUtils';
 
 function extractPlayerOptions(config: unknown): Record<string, any> {
@@ -42,6 +43,7 @@ function createPlayerProxy(
 			const normalizedOptions = extractPlayerOptions(options);
 			const effectiveArgs = [container, normalizedOptions, ...extraArgs];
 			const instance = Reflect.construct(target, effectiveArgs, newTarget);
+			attachSceneRenderHooks(instance._scene);
 			patchPlayerSlidesNavigation(instance);
 			patchPlayerSequence(instance);
 			onCapture(instance);
@@ -80,11 +82,43 @@ function patchPlayerSlidesNavigation(player: any): void {
 	}
 }
 
+/**
+ * When a sequence uses `slidesMode: true` without explicit `nextSlide()` boundaries,
+ * MasterTimeline turns every `wait()` segment into a separate empty click stop.
+ * Merge each wait-only segment into the preceding animation slide to eliminate dead clicks.
+ */
+export function coalesceWaitSlides(timeline: any): void {
+	if (!timeline) return;
+	const boundaries: any[] = timeline._slideBoundaries ?? [];
+	const segments: any[] = timeline._segments ?? [];
+	if (boundaries.length > 0 || segments.length === 0) return;
+
+	const coalesced: any[] = [];
+	for (const seg of segments) {
+		const prev = coalesced[coalesced.length - 1];
+		if (seg.isWait && prev) {
+			prev.endSegmentIndex = seg.index;
+			prev.endTime = seg.endTime;
+		} else {
+			coalesced.push({
+				index: coalesced.length,
+				startSegmentIndex: seg.index,
+				endSegmentIndex: seg.index,
+				startTime: seg.startTime,
+				endTime: seg.endTime,
+				loop: false,
+				autoNext: false,
+			});
+		}
+	}
+	timeline._slides = coalesced;
+}
+
 function patchPlayerSequence(player: any): void {
 	const originalSequence = typeof player.sequence === 'function' ? player.sequence.bind(player) : null;
 	if (!originalSequence) return;
 	player.sequence = async function(builder: (scene: any) => Promise<void>): Promise<void> {
-		return originalSequence(async (recScene: any) => {
+		await originalSequence(async (recScene: any) => {
 			const sceneProxy = new Proxy(recScene, {
 				get(target, prop, receiver) {
 					if (prop in target) {
@@ -100,6 +134,9 @@ function patchPlayerSequence(player: any): void {
 			});
 			return builder(sceneProxy);
 		});
+		coalesceWaitSlides(player._masterTimeline);
+		player._ui?.setSegments?.(player._masterTimeline);
+		player._scene?.render?.();
 	};
 }
 

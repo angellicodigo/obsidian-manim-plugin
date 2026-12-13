@@ -156,7 +156,7 @@ export function registerManimCodeBlockProcessor(plugin: ManimPlugin): void {
 		};
 
 		/** `resumeTime`: where the previous run was, or null to start from the beginning. */
-		const execute = async (resumeTime: number | null) => {
+		const execute = async (resumeTime: number | null, startPlayer = false) => {
 			pendingPlaybackTimeByBlock.delete(blockKey);
 			const executionId = ++executionCounter;
 			const isStale = () => unloaded || executionId !== executionCounter;
@@ -175,6 +175,8 @@ export function registerManimCodeBlockProcessor(plugin: ManimPlugin): void {
 				if (mountedScene) currentScene = mountedScene;
 				if (resumeTime !== null && currentScene?.seek && currentScene.play) {
 					currentScene.seek(Math.max(0, resumeTime - plugin.settings.playbackLeadInSeconds));
+					await currentScene.play();
+				} else if (startPlayer && typeof currentScene?.getDuration === 'function' && currentScene.play) {
 					await currentScene.play();
 				}
 				if (typeof currentScene?.onStateChange !== 'function') setRunState('idle');
@@ -197,12 +199,18 @@ export function registerManimCodeBlockProcessor(plugin: ManimPlugin): void {
 				setRunState('running');
 				return;
 			}
+			// If a Player scene is already mounted and idle (e.g. from autoRun='visible' at 0:00),
+			// start playback directly instead of tearing down and recreating it paused at 0:00.
+			if (currentScene && typeof currentScene.getDuration === 'function' && typeof currentScene.play === 'function') {
+				void currentScene.play();
+				return;
+			}
 			// Idle: a fresh run. It only resumes mid-animation when this block was just re-rendered
 			// (pending time saved on unload); replaying a finished animation starts from the beginning.
-			void execute(pendingPlaybackTimeByBlock.get(blockKey) ?? null);
+			void execute(pendingPlaybackTimeByBlock.get(blockKey) ?? null, true);
 		};
 		runButton.addEventListener('click', (event) => { event.preventDefault(); event.stopPropagation(); runOrPause(); });
-		restartButton.addEventListener('click', (event) => { event.preventDefault(); event.stopPropagation(); void execute(null); });
+		restartButton.addEventListener('click', (event) => { event.preventDefault(); event.stopPropagation(); void execute(null, true); });
 
 		// Obsidian calls `unload()` on every child component, so this must be a real component (a plain
 		// object without `unload` throws inside Obsidian's teardown and leaves the old widget behind).

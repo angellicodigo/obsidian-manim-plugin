@@ -2,6 +2,7 @@ import * as manimWeb from 'manim-web';
 import { prepareCode, transpileToJavaScript } from './codePrep';
 import { attachScenePauseController } from './sceneController';
 import { createPlayerProxy, attachPlayerInteractions, createPlayerSceneAdapter, resolveActivePlayer } from './playerAdapter';
+import { attachSceneRenderHooks, installGeometryNaNGuard } from './renderOptimizer';
 import { safely } from './runtimeUtils';
 
 export interface SceneStateChange {
@@ -52,11 +53,24 @@ function createDocumentProxy(container: HTMLElement): Document {
 	}) as Document;
 }
 
+const SCENE_CLASS_EXPORTS = new Set(['Scene', 'ThreeDScene', 'SpecialThreeDScene', 'MovingCameraScene']);
+
+function createSceneClassProxy<T extends Function>(SceneClass: T): T {
+	return new Proxy(SceneClass, {
+		construct(target, args, newTarget) {
+			const instance = Reflect.construct(target, args, newTarget);
+			attachSceneRenderHooks(instance);
+			return instance;
+		},
+	});
+}
+
 export async function runManimSource(
 	source: string,
 	outputEl: HTMLElement,
 	onSceneReady?: (scene: ConstructableScene) => void,
 ): Promise<ConstructableScene | null> {
+	installGeometryNaNGuard(manimWeb);
 	outputEl.empty();
 
 	const viewport = outputEl.createDiv({ cls: 'manim-canvas-viewport' });
@@ -69,10 +83,22 @@ export async function runManimSource(
 	const playerProxy = createPlayerProxy(manimWeb.Player, mount, (instance) => {
 		capturedPlayer = instance;
 	});
+	const proxiedScenesByName = new Map<string, any>();
 
 	const manimWebProxy = new Proxy(manimWeb, {
 		get(target, prop, receiver) {
 			if (prop === 'Player') return playerProxy;
+			if (typeof prop === 'string' && SCENE_CLASS_EXPORTS.has(prop)) {
+				let cached = proxiedScenesByName.get(prop);
+				if (!cached) {
+					const orig = Reflect.get(target, prop, receiver);
+					if (typeof orig === 'function') {
+						cached = createSceneClassProxy(orig);
+						proxiedScenesByName.set(prop, cached);
+					}
+				}
+				if (cached) return cached;
+			}
 			return Reflect.get(target, prop, receiver);
 		},
 	});
@@ -112,12 +138,14 @@ export async function runManimSource(
 		if (isSceneClass) {
 			const SceneClass = candidate as new (container: HTMLElement) => ConstructableScene;
 			const scene = new SceneClass(mount);
+			attachSceneRenderHooks(scene);
 			attachScenePauseController(scene, mount);
 			onSceneReady?.(scene);
 			if (typeof scene.construct === 'function') await scene.construct();
 			return scene;
 		} else {
 			const scene = new (manimWeb.Scene as any)(mount) as ConstructableScene;
+			attachSceneRenderHooks(scene);
 			attachScenePauseController(scene, mount);
 			onSceneReady?.(scene);
 			await (candidate as (scene: ConstructableScene) => Promise<void> | void)(scene);
